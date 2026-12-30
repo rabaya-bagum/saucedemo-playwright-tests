@@ -1,0 +1,116 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 6 * * *' # Nightly regression, 06:17 UTC
+  workflow_dispatch:
+
+# A new push to a pull request cancels its older run. Runs on main always finish.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Lint and types
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+
+  ui:
+    name: UI (${{ matrix.browser }})
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      # 2 jobs x 2 workers = 4 at once, our limit for a public site we do not own (R-09).
+      max-parallel: 2
+      matrix:
+        browser: [chromium, firefox, webkit]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps ${{ matrix.browser }}
+      - run: npx playwright test --project=${{ matrix.browser }}
+        env:
+          SAUCE_PASSWORD: ${{ secrets.SAUCE_PASSWORD }}
+          PLAYWRIGHT_BLOB_OUTPUT_NAME: report-${{ matrix.browser }}.zip
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: raw-${{ matrix.browser }}
+          path: |
+            blob-report/
+            allure-results/
+          retention-days: 7
+
+  report:
+    name: Build reports
+    needs: ui
+    if: ${{ !cancelled() && needs.ui.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: raw-*
+          path: raw
+          merge-multiple: true
+      - name: Merge into one Playwright and one Allure report
+        run: |
+          mkdir -p site
+          npx playwright merge-reports --reporter=html raw/blob-report
+          mv playwright-report site/playwright
+          npx allure generate raw/allure-results --clean --output site/allure --name "Swag Labs"
+          cp .github/report-index.html site/index.html
+      - uses: actions/upload-artifact@v7
+        with:
+          name: reports
+          path: site/
+          retention-days: 14
+      - uses: actions/upload-pages-artifact@v5
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: site/
+
+  publish:
+    name: Publish reports
+    needs: report
+    # Pull requests never publish. A failed test run on main still does, so failures can be read.
+    if: ${{ !cancelled() && needs.report.result == 'success' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5
